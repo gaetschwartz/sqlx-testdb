@@ -14,6 +14,8 @@ const OBJECT_IN_USE: &str = "55006";
 const INVALID_CATALOG_NAME: &str = "3D000";
 const TOO_MANY_CONNECTIONS: &str = "53300";
 const CANNOT_CONNECT_NOW: &str = "57P03";
+/// The first server version whose `CREATE DATABASE` takes a `STRATEGY`.
+const STRATEGY_SINCE: u32 = 150_000;
 
 impl Backend for Postgres {
     const MAX_IDENTIFIER_BYTES: usize = 63;
@@ -105,8 +107,15 @@ impl Backend for Postgres {
         template: &str,
     ) -> Result<(), sqlx::Error> {
         let (name, template) = (Self::quote_identifier(name), Self::quote_identifier(template));
-        conn.execute(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name} TEMPLATE {template}")))
-            .await?;
+        // the default writes every page of the template to the WAL as well
+        let strategy = match conn.server_version_num() {
+            Some(STRATEGY_SINCE..) => " STRATEGY FILE_COPY",
+            Some(_) | None => "",
+        };
+        conn.execute(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {name} TEMPLATE {template}{strategy}"
+        )))
+        .await?;
         Ok(())
     }
 
