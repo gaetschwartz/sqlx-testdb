@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use futures_util::FutureExt;
@@ -7,6 +8,7 @@ use snafu::{Report, ResultExt};
 use sqlx::migrate::Migrator;
 use sqlx::pool::PoolOptions;
 use sqlx::{Connection, Pool};
+use tokio::runtime::Runtime;
 
 use crate::args::{TestArgs, TestOutcome};
 use crate::backend::{Backend, ConnectOptionsOf, DropMode, LockKey, LockPurpose, Registration};
@@ -53,6 +55,11 @@ where
     Fut: Future,
     Fut::Output: TestOutcome,
 {
+    let (config, fixtures) = resolve(spec, test_path);
+    drive::<DB, A>(&config, test_path, &fixtures, erase(test));
+}
+
+fn resolve(spec: &TestSpec, test_path: &str) -> (Cow<'static, Config>, Vec<Utf8PathBuf>) {
     let manifest_dir =
         std::env::var(MANIFEST_DIR_VAR).map_or(Cow::Borrowed(spec.manifest_dir), Cow::Owned);
     let manifest_dir = Utf8Path::new(manifest_dir.as_ref());
@@ -71,8 +78,26 @@ where
         };
     }
     let source_dir = manifest_dir.join(spec.source_dir);
-    let fixtures: Vec<Utf8PathBuf> = spec.fixtures.iter().map(|f| source_dir.join(f)).collect();
-    run_with(&config, test_path, &fixtures, test);
+    let fixtures = spec.fixtures.iter().map(|f| source_dir.join(f)).collect();
+    (config, fixtures)
+}
+
+/// The test behind one type, so that what drives it is compiled once and not for every test.
+type Test<'a, A> = Box<dyn FnOnce(A) -> Body<'a> + 'a>;
+type Body<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
+
+fn erase<'a, A, F, Fut>(test: F) -> Test<'a, A>
+where
+    A: 'a,
+    F: FnOnce(A) -> Fut + 'a,
+    Fut: Future + 'a,
+    Fut::Output: TestOutcome,
+{
+    Box::new(move |args| {
+        Box::pin(
+            async move { test(args).await.into_result().map_err(|failure| format!("{failure:?}")) },
+        )
+    })
 }
 
 pub fn run_with<DB, A, F, Fut>(config: &Config, test_path: &str, fixtures: &[Utf8PathBuf], test: F)
@@ -83,23 +108,46 @@ where
     Fut: Future,
     Fut::Output: TestOutcome,
 {
+    drive::<DB, A>(config, test_path, fixtures, erase(test));
+}
+
+fn drive<DB: Backend, A: TestArgs<DB>>(
+    config: &Config,
+    test_path: &str,
+    fixtures: &[Utf8PathBuf],
+    test: Test<'_, A>,
+) {
+    let (runtime, db) = start::<DB>(config, test_path, fixtures);
+    let args = match runtime.block_on(A::make(&db)) {
+        Ok(args) => args,
+        Err(e) => {
+            runtime.block_on(db.finish(Verdict::Discard));
+            panic!("{test_path}: {}", Report::from_error(e));
+        }
+    };
+    conclude(&runtime, db, test_path, test(args));
+}
+
+fn start<DB: Backend>(
+    config: &Config,
+    test_path: &str,
+    fixtures: &[Utf8PathBuf],
+) -> (Runtime, TestDb<DB>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context(RuntimeSnafu)
         .unwrap_or_else(|e| panic!("{test_path}: {}", Report::from_error(e)));
+    let db = runtime
+        .block_on(TestDb::<DB>::create(config, test_path, fixtures))
+        .unwrap_or_else(|e| panic!("{test_path}: {}", Report::from_error(e)));
+    (runtime, db)
+}
+
+fn conclude<DB: Backend>(runtime: &Runtime, db: TestDb<DB>, test_path: &str, body: Body<'_>) {
+    let outcome = runtime.block_on(AssertUnwindSafe(body).catch_unwind());
     runtime.block_on(async move {
-        let db = TestDb::<DB>::create(config, test_path, fixtures)
-            .await
-            .unwrap_or_else(|e| panic!("{test_path}: {}", Report::from_error(e)));
-        let args = match A::make(&db).await {
-            Ok(args) => args,
-            Err(e) => {
-                db.finish(Verdict::Discard).await;
-                panic!("{test_path}: {}", Report::from_error(e));
-            }
-        };
-        match AssertUnwindSafe(async move { test(args).await.into_result() }).catch_unwind().await {
+        match outcome {
             Ok(Ok(())) => {
                 if let Err(e) = db.drop_database().await {
                     panic!("{test_path}: {}", Report::from_error(e));
@@ -107,7 +155,7 @@ where
             }
             Ok(Err(failure)) => {
                 db.finish(Verdict::Failed).await;
-                panic!("{test_path}: the test returned {failure:?}");
+                panic!("{test_path}: the test returned {failure}");
             }
             Err(panic) => {
                 db.finish(Verdict::Failed).await;
