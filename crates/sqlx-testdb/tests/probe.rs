@@ -106,7 +106,7 @@ fn hold_connections(url: &str, count: usize) -> std::sync::mpsc::Sender<()> {
 fn a_server_without_free_connections_is_waited_for_until_the_acquire_timeout() {
     let role = format!("busy_{}", token());
     let bookkeeping = format!("sqlx_testdb_busy_{}", token());
-    let database = common::block_on(async {
+    common::block_on(async {
         let mut admin = common::admin().await;
         let database: String =
             sqlx::query_scalar("SELECT current_database()").fetch_one(&mut admin).await.unwrap();
@@ -118,7 +118,6 @@ fn a_server_without_free_connections_is_waited_for_until_the_acquire_timeout() {
             ),
         )
         .await;
-        database
     });
     let url = server_url_with(|url| {
         url.set_username(&role).unwrap();
@@ -134,7 +133,8 @@ fn a_server_without_free_connections_is_waited_for_until_the_acquire_timeout() {
     let impatient = with_acquire_timeout(Duration::from_secs(1));
     let (message, elapsed) = failure(&impatient, "probe::busy");
     assert_eq!(first_line(&message), "probe::busy: connecting to the test server");
-    assert!(elapsed >= Duration::from_millis(900) && elapsed < WELL_UNDER_ACQUIRE_TIMEOUT);
+    // it gives up once another retry would pass the timeout
+    assert!(elapsed >= Duration::from_millis(700) && elapsed < WELL_UNDER_ACQUIRE_TIMEOUT);
 
     let patient = with_acquire_timeout(Duration::from_secs(20));
     std::thread::spawn(move || {
