@@ -2,8 +2,9 @@
 
 use std::fmt::Write as _;
 use std::process::Command;
+use std::sync::Arc;
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 const OUT_VAR: &str = "SQLX_TESTDB_REUSE_OUT";
 
@@ -58,8 +59,20 @@ async fn child_a_leaves_a_transaction_open(pool: PgPool) {
 
 #[ignore = "run by the test below"]
 #[sqlx_testdb::test]
-async fn child_b_closes_the_pool(pool: PgPool) {
+async fn child_b_hooks_and_closes_the_pool(pool: PgPool) {
     untouched(&pool).await;
+    let hooked = sqlx_testdb::before_acquire(
+        &pool,
+        Arc::new(|conn: &mut PgConnection| {
+            Box::pin(async move {
+                sqlx::query("SET work_mem = '77MB'").execute(conn).await?;
+                Ok(())
+            })
+        }),
+    );
+    assert!(hooked);
+    let setting: String = sqlx::query_scalar("SHOW work_mem").fetch_one(&pool).await.unwrap();
+    assert_eq!(setting, "77MB");
     pool.close().await;
 }
 

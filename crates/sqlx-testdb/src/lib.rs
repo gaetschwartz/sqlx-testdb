@@ -21,4 +21,5 @@ pub use backend::{
 pub use config::{CONFIG_FILE, CONFIG_PATH_VAR, Config, PoolSettings, Schema, SweepSettings};
 pub use error::Error;
 pub use harness::{SchemaOverride, TestDb, TestSpec, run, run_with, url_of};
+pub use reuse::{AcquireHook, before_acquire};
 pub use sqlx_testdb_macros::test;
