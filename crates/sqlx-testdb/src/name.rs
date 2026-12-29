@@ -6,6 +6,7 @@ use crate::error::{Error, InvalidNameSnafu, NameTooLongSnafu};
 
 const TEMPLATE_INFIX: &str = "_template_";
 const BUILDING_INFIX: &str = "_building_";
+const SHARED_INFIX: &str = "_shared_";
 
 const TEST_HASH_CHARS: usize = 10;
 const RUN_HASH_CHARS: usize = 8;
@@ -86,6 +87,17 @@ impl Names<'_> {
         name.push_str(self.prefix);
         name.push_str(TEMPLATE_INFIX);
         push_hex_prefix(&mut name, schema_digest, SCHEMA_HASH_CHARS);
+        name
+    }
+
+    /// The `nth` database that test processes with this schema use one after another.
+    pub fn shared(self, digest: &[u8], nth: usize) -> String {
+        let mut name = String::with_capacity(self.prefix.len() + TEMPLATE_SUFFIX_BYTES);
+        name.push_str(self.prefix);
+        name.push_str(SHARED_INFIX);
+        push_hex_prefix(&mut name, digest, SCHEMA_HASH_CHARS);
+        name.push('_');
+        name.push_str(&nth.to_string());
         name
     }
 
@@ -216,6 +228,9 @@ mod tests {
         assert_plain(&template, POSTGRES_MAX_IDENTIFIER_BYTES);
         assert!(template.starts_with(&NAMES.template_prefix()), "{template}");
         assert_eq!(template.len(), NAMES.prefix.len() + TEMPLATE_SUFFIX_BYTES);
+        let shared = NAMES.shared(&Sha256::digest(b"CREATE TABLE a ();"), 12);
+        assert_plain(&shared, POSTGRES_MAX_IDENTIFIER_BYTES);
+        assert!(shared.starts_with("tdb_shared_") && shared.ends_with("_12"), "{shared}");
         let building = NAMES.building();
         assert_plain(&building, POSTGRES_MAX_IDENTIFIER_BYTES);
         assert!(building.starts_with(&NAMES.building_prefix()), "{building}");

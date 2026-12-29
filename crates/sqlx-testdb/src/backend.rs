@@ -36,6 +36,7 @@ pub enum LockPurpose {
     Bootstrap,
     Sweep,
     Template,
+    Shared,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,6 +48,7 @@ impl LockPurpose {
             Self::Bootstrap => "bootstrap",
             Self::Sweep => "sweep",
             Self::Template => "template",
+            Self::Shared => "shared",
         }
     }
 }
@@ -78,6 +80,8 @@ impl fmt::Display for LockKey {
 
 pub trait Backend: Database {
     const MAX_IDENTIFIER_BYTES: usize;
+    /// What [`Backend::install_reset`] runs.
+    const RESET_SQL: &'static str;
 
     fn quote_identifier(name: &str) -> String;
 

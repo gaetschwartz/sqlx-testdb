@@ -93,7 +93,7 @@ pub fn drive<DB: Backend, A: TestArgs<DB>>(
     let args = match runtime.block_on(A::make(&shared.db)) {
         Ok(args) => args,
         Err(e) => {
-            CONNECTIONS.block_on(shared.finish(config, Verdict::Discard));
+            CONNECTIONS.block_on(shared.finish(config));
             fail(e)
         }
     };
@@ -103,11 +103,11 @@ pub fn drive<DB: Backend, A: TestArgs<DB>>(
     match outcome {
         Ok(Ok(())) => CONNECTIONS.block_on(shared.give_back(key, config)),
         Ok(Err(failure)) => {
-            CONNECTIONS.block_on(shared.finish(config, Verdict::Failed));
+            CONNECTIONS.block_on(shared.finish(config));
             panic!("{test_path}: the test returned {failure}");
         }
         Err(panic) => {
-            CONNECTIONS.block_on(shared.finish(config, Verdict::Failed));
+            CONNECTIONS.block_on(shared.finish(config));
             std::panic::resume_unwind(panic);
         }
     }
@@ -123,10 +123,7 @@ fn take<DB: Backend>(key: usize) -> Option<Shared<DB>> {
 
 impl<DB: Backend> Shared<DB> {
     async fn create(config: &Config, test_path: &str) -> Result<Self, Error> {
-        let db = TestDb::<DB>::create(config, test_path, &[]).await?;
-        let mut conn = db.connect().await?;
-        DB::install_reset(&mut conn).await.context(BookkeepingSnafu)?;
-        sqlx::Connection::close(conn).await.context(ConnectSnafu)?;
+        let db = TestDb::<DB>::shared(config, test_path).await?;
         let mut shared = Self { db, opened: Arc::default(), known: 0 };
         shared.replace_pool(config);
         shared.refresh(config).await?;
@@ -177,13 +174,13 @@ impl<DB: Backend> Shared<DB> {
         }
         match tokio::time::timeout(REFRESH_TIMEOUT, self.refresh(config)).await {
             Ok(Ok(())) => IDLE.lock().push((key, Box::new(self))),
-            Ok(Err(_)) | Err(_) => self.finish(config, Verdict::Discard).await,
+            Ok(Err(_)) | Err(_) => self.finish(config).await,
         }
     }
 
-    async fn finish(mut self, config: &Config, verdict: Verdict) {
+    async fn finish(mut self, config: &Config) {
         self.replace_pool(config);
-        self.db.finish(verdict).await;
+        self.db.finish(Verdict::Discard).await;
     }
 
     /// Leaves every connection of the pool open and clean, so that few tests have to open one.

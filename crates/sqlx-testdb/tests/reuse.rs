@@ -38,6 +38,8 @@ async fn untouched(pool: &PgPool) {
     assert_eq!(locks, 0);
     let setting: String = sqlx::query_scalar("SHOW work_mem").fetch_one(pool).await.unwrap();
     assert_ne!(setting, "77MB");
+    let extra: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'widgets'::regclass AND attname = 'extra')").fetch_one(pool).await.unwrap();
+    assert!(!extra);
 }
 
 #[ignore = "run by the test below"]
@@ -97,7 +99,7 @@ async fn child_e_follows_a_failure(pool: PgPool) {
 }
 
 #[test]
-fn tests_of_one_process_share_a_database_until_one_changes_the_schema_or_fails() {
+fn tests_of_one_process_share_a_database_and_leave_nothing_in_it() {
     let out = std::env::temp_dir().join(format!("sqlx-testdb-reuse-{}", std::process::id()));
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["child_", "--ignored", "--test-threads=1"])
@@ -111,7 +113,5 @@ fn tests_of_one_process_share_a_database_until_one_changes_the_schema_or_fails()
     std::fs::remove_file(&out).unwrap();
     let names: Vec<&str> = seen.lines().collect();
     let [a, b, c, d, e] = names[..] else { panic!("{names:?}") };
-    assert_eq!((a, a), (b, c));
-    assert_ne!(c, d);
-    assert_ne!(d, e);
+    assert_eq!([a; 4], [b, c, d, e]);
 }

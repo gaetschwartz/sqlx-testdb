@@ -4,6 +4,7 @@ use std::pin::Pin;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use futures_util::FutureExt;
+use sha2::{Digest as _, Sha256};
 use snafu::{Report, ResultExt};
 use sqlx::migrate::Migrator;
 use sqlx::pool::PoolOptions;
@@ -14,7 +15,7 @@ use crate::args::{TestArgs, TestOutcome};
 use crate::backend::{Backend, ConnectOptionsOf, DropMode, LockKey, LockPurpose, Registration};
 use crate::config::{Config, PoolSettings, Schema};
 use crate::error::{
-    ApplyFixtureSnafu, BookkeepingSnafu, ConnectOptionsSnafu, ConnectSnafu, Error,
+    ApplyFixtureSnafu, BookkeepingSnafu, ConnectOptionsSnafu, ConnectSnafu, Error, LockSnafu,
     ReadFixtureSnafu, RuntimeSnafu,
 };
 use crate::name::{self, Names};
@@ -176,6 +177,12 @@ fn conclude<DB: Backend>(runtime: &Runtime, db: TestDb<DB>, test_path: &str, bod
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Once,
+    Shared,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Discard,
     Failed,
@@ -209,10 +216,24 @@ impl<DB: Backend> TestDb<DB> {
         DB::Connection::connect_with(&self.options).await.context(ConnectSnafu)
     }
 
-    pub async fn create(
+    async fn create(
         config: &Config,
         test_path: &str,
         fixtures: &[Utf8PathBuf],
+    ) -> Result<Self, Error> {
+        Self::make(config, test_path, fixtures, Use::Once).await
+    }
+
+    /// A database another process may have used before, emptied, or a new one.
+    pub async fn shared(config: &Config, test_path: &str) -> Result<Self, Error> {
+        Self::make(config, test_path, &[], Use::Shared).await
+    }
+
+    async fn make(
+        config: &Config,
+        test_path: &str,
+        fixtures: &[Utf8PathBuf],
+        purpose: Use,
     ) -> Result<Self, Error> {
         let names =
             Names { prefix: &config.prefix, bookkeeping_schema: &config.bookkeeping_schema }
@@ -246,7 +267,16 @@ impl<DB: Backend> TestDb<DB> {
             .await
             .context(BookkeepingSnafu)?;
         let run = name::current_run_key(config.project_root.as_str());
-        let name = names.database(test_path, &run);
+        let name = match purpose {
+            Use::Once => names.database(test_path, &run),
+            Use::Shared => {
+                let name = lease::<DB>(&mut conn, names, &schema.digest()).await?;
+                DB::forget_database(&mut conn, names.bookkeeping_schema, &name)
+                    .await
+                    .context(BookkeepingSnafu)?;
+                name
+            }
+        };
         let registration = Registration {
             run: &run,
             project_root: config.project_root.as_str(),
@@ -265,13 +295,24 @@ impl<DB: Backend> TestDb<DB> {
             sweep::sweep::<DB>(&mut conn, &ctx).await?;
             template::touch_existing::<DB>(&mut conn, &ctx).await?;
         }
-        if let Err(e) = template::clone_into::<DB>(&mut conn, &ctx, &schema, &server, &name).await {
+        let options = DB::options_for_database(&server, &name);
+        let emptied = purpose == Use::Shared && emptied::<DB>(&mut conn, &options, &name).await?;
+        let made = if emptied {
+            Ok(())
+        } else {
+            template::clone_into::<DB>(&mut conn, &ctx, &schema, &server, &name).await
+        };
+        if let Err(e) = made {
             DB::forget_database(&mut conn, names.bookkeeping_schema, &name)
                 .await
                 .context(BookkeepingSnafu)?;
             return Err(e);
         }
-        let options = DB::options_for_database(&server, &name);
+        if purpose == Use::Shared && !emptied {
+            let mut conn = DB::Connection::connect_with(&options).await.context(ConnectSnafu)?;
+            DB::install_reset(&mut conn).await.context(BookkeepingSnafu)?;
+            conn.close().await.context(ConnectSnafu)?;
+        }
         let pool = pool_options(config.pool).connect_lazy_with(options.clone());
         let db = Self {
             name,
@@ -337,6 +378,46 @@ impl<DB: Backend> TestDb<DB> {
             ),
         }
     }
+}
+
+/// The first shared database that no other process holds; the lock ends with `conn`.
+async fn lease<DB: Backend>(
+    conn: &mut DB::Connection,
+    names: Names<'_>,
+    schema_digest: &[u8],
+) -> Result<String, Error> {
+    let digest = Sha256::new().chain_update(schema_digest).chain_update(DB::RESET_SQL).finalize();
+    let mut nth = 0;
+    loop {
+        let name = names.shared(&digest, nth);
+        let key = LockKey::new(LockPurpose::Shared, &[&name]);
+        if DB::try_lock(conn, key).await.context(LockSnafu { key })? {
+            return Ok(name);
+        }
+        nth += 1;
+    }
+}
+
+/// Whether the database exists and is empty now; one that cannot be emptied is dropped.
+async fn emptied<DB: Backend>(
+    conn: &mut DB::Connection,
+    options: &ConnectOptionsOf<DB>,
+    name: &str,
+) -> Result<bool, Error> {
+    if !DB::database_exists(conn, name).await.context(BookkeepingSnafu)? {
+        return Ok(false);
+    }
+    let reset = async {
+        let mut target = DB::Connection::connect_with(options).await?;
+        let session = DB::clean_session(&mut target).await?;
+        DB::reset_database(&mut target, &[session]).await?;
+        target.close().await
+    };
+    if reset.await.is_ok() {
+        return Ok(true);
+    }
+    template::drop::<DB>(conn, name, DropMode::Force).await?;
+    Ok(false)
 }
 
 pub fn url_of<DB: sqlx::Database>(pool: &Pool<DB>) -> String {

@@ -22,6 +22,7 @@ const REUSED_STATEMENTS: usize = 600;
 
 impl Backend for Postgres {
     const MAX_IDENTIFIER_BYTES: usize = 63;
+    const RESET_SQL: &'static str = include_str!("install.sql");
 
     fn quote_identifier(name: &str) -> String {
         let mut quoted = String::with_capacity(name.len() + 2);
@@ -376,7 +377,7 @@ impl Backend for Postgres {
     }
 
     async fn install_reset(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
-        sqlx::raw_sql(include_str!("install.sql")).execute(conn).await?;
+        sqlx::raw_sql(Self::RESET_SQL).execute(conn).await?;
         Ok(())
     }
 }
