@@ -220,4 +220,22 @@ pub trait Backend: Database {
         current: &str,
         idle_after: Duration,
     ) -> impl Future<Output = Result<Vec<String>, sqlx::Error>>;
+
+    /// The options of the pool that serves one test after another.
+    fn options_for_reuse(options: &ConnectOptionsOf<Self>) -> ConnectOptionsOf<Self>;
+
+    /// Undoes what a test left in the session, and returns the session's id.
+    fn clean_session(
+        conn: &mut Self::Connection,
+    ) -> impl Future<Output = Result<i32, sqlx::Error>> + Send;
+
+    /// Puts the rows and sequences back as the schema made them and ends every session but `kept`;
+    /// an error when the test changed the schema.
+    fn reset_database(
+        conn: &mut Self::Connection,
+        kept: &[i32],
+    ) -> impl Future<Output = Result<(), sqlx::Error>>;
+
+    /// Prepares a new database for [`Backend::reset_database`].
+    fn install_reset(conn: &mut Self::Connection) -> impl Future<Output = Result<(), sqlx::Error>>;
 }

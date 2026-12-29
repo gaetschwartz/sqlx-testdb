@@ -17,6 +17,9 @@ const CANNOT_CONNECT_NOW: &str = "57P03";
 /// The first server version whose `CREATE DATABASE` takes a `STRATEGY`.
 const STRATEGY_SINCE: u32 = 150_000;
 
+/// How many prepared statements a session keeps when it serves many tests.
+const REUSED_STATEMENTS: usize = 600;
+
 impl Backend for Postgres {
     const MAX_IDENTIFIER_BYTES: usize = 63;
 
@@ -349,6 +352,32 @@ impl Backend for Postgres {
             .bind(idle_after.as_secs_f64())
             .fetch_all(conn)
             .await
+    }
+
+    fn options_for_reuse(options: &PgConnectOptions) -> PgConnectOptions {
+        options.clone().statement_cache_capacity(REUSED_STATEMENTS)
+    }
+
+    async fn clean_session(conn: &mut PgConnection) -> Result<i32, sqlx::Error> {
+        sqlx::raw_sql("SELECT pg_advisory_unlock_all(); UNLISTEN *; RESET ALL; DISCARD TEMP")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(conn).await
+    }
+
+    async fn reset_database(conn: &mut PgConnection, kept: &[i32]) -> Result<(), sqlx::Error> {
+        let grown: Vec<String> =
+            sqlx::query_scalar("SELECT _testdb.reset($1)").bind(kept).fetch_one(&mut *conn).await?;
+        if !grown.is_empty() {
+            let vacuum = format!("VACUUM {}", grown.join(", "));
+            conn.execute(sqlx::AssertSqlSafe(vacuum)).await?;
+        }
+        Ok(())
+    }
+
+    async fn install_reset(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+        sqlx::raw_sql(include_str!("install.sql")).execute(conn).await?;
+        Ok(())
     }
 }
 

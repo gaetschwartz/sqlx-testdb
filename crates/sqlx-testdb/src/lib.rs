@@ -9,6 +9,7 @@ mod name;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod probe;
+mod reuse;
 mod schema;
 mod sweep;
 mod template;

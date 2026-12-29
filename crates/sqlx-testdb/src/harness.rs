@@ -19,7 +19,7 @@ use crate::error::{
 };
 use crate::name::{self, Names};
 use crate::schema::LoadedSchema;
-use crate::{probe, sweep, template};
+use crate::{probe, reuse, sweep, template};
 
 const MANIFEST_DIR_VAR: &str = "CARGO_MANIFEST_DIR";
 
@@ -56,6 +56,12 @@ where
     Fut::Output: TestOutcome,
 {
     let (config, fixtures) = resolve(spec, test_path);
+    if let Cow::Borrowed(config) = config
+        && fixtures.is_empty()
+        && reuse::enabled()
+    {
+        return reuse::drive::<DB, A>(config, test_path, erase(test));
+    }
     drive::<DB, A>(&config, test_path, &fixtures, erase(test));
 }
 
@@ -83,8 +89,8 @@ fn resolve(spec: &TestSpec, test_path: &str) -> (Cow<'static, Config>, Vec<Utf8P
 }
 
 /// The test behind one type, so that what drives it is compiled once and not for every test.
-type Test<'a, A> = Box<dyn FnOnce(A) -> Body<'a> + 'a>;
-type Body<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
+pub type Test<'a, A> = Box<dyn FnOnce(A) -> Body<'a> + 'a>;
+pub type Body<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + 'a>>;
 
 fn erase<'a, A, F, Fut>(test: F) -> Test<'a, A>
 where
@@ -133,15 +139,19 @@ fn start<DB: Backend>(
     test_path: &str,
     fixtures: &[Utf8PathBuf],
 ) -> (Runtime, TestDb<DB>) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context(RuntimeSnafu)
-        .unwrap_or_else(|e| panic!("{test_path}: {}", Report::from_error(e)));
+    let runtime = test_runtime(test_path);
     let db = runtime
         .block_on(TestDb::<DB>::create(config, test_path, fixtures))
         .unwrap_or_else(|e| panic!("{test_path}: {}", Report::from_error(e)));
     (runtime, db)
+}
+
+pub fn test_runtime(test_path: &str) -> Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context(RuntimeSnafu)
+        .unwrap_or_else(|e| panic!("{test_path}: {}", Report::from_error(e)))
 }
 
 fn conclude<DB: Backend>(runtime: &Runtime, db: TestDb<DB>, test_path: &str, body: Body<'_>) {
@@ -166,7 +176,7 @@ fn conclude<DB: Backend>(runtime: &Runtime, db: TestDb<DB>, test_path: &str, bod
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
+pub enum Verdict {
     Discard,
     Failed,
 }
@@ -199,7 +209,7 @@ impl<DB: Backend> TestDb<DB> {
         DB::Connection::connect_with(&self.options).await.context(ConnectSnafu)
     }
 
-    async fn create(
+    pub async fn create(
         config: &Config,
         test_path: &str,
         fixtures: &[Utf8PathBuf],
@@ -280,6 +290,10 @@ impl<DB: Backend> TestDb<DB> {
         Ok(db)
     }
 
+    pub fn use_pool(&mut self, pool: Pool<DB>) {
+        self.pool = pool;
+    }
+
     async fn apply_fixtures(&self, paths: &[Utf8PathBuf], sql: &[String]) -> Result<(), Error> {
         if sql.is_empty() {
             return Ok(());
@@ -292,7 +306,7 @@ impl<DB: Backend> TestDb<DB> {
         conn.close().await.context(ConnectSnafu)
     }
 
-    async fn drop_database(mut self) -> Result<(), Error> {
+    pub async fn drop_database(mut self) -> Result<(), Error> {
         self.pool.close().await;
         let dropped = template::drop::<DB>(&mut self.master, &self.name, DropMode::Force).await;
         let forgotten = match dropped {
@@ -305,7 +319,7 @@ impl<DB: Backend> TestDb<DB> {
         forgotten
     }
 
-    async fn finish(mut self, verdict: Verdict) {
+    pub async fn finish(mut self, verdict: Verdict) {
         let (test_path, name) = (self.test_path.clone(), self.name.clone());
         if verdict == Verdict::Discard || !self.keep_failed {
             if let Err(e) = self.drop_database().await {
@@ -329,7 +343,7 @@ pub fn url_of<DB: sqlx::Database>(pool: &Pool<DB>) -> String {
     sqlx::ConnectOptions::to_url_lossy(&*pool.connect_options()).into()
 }
 
-fn pool_options<DB: Backend>(settings: PoolSettings) -> PoolOptions<DB> {
+pub fn pool_options<DB: Backend>(settings: PoolSettings) -> PoolOptions<DB> {
     PoolOptions::new()
         .max_connections(settings.max_connections)
         .idle_timeout(settings.idle_timeout)
